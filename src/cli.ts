@@ -4,7 +4,15 @@ import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module';
 import { exec } from 'child_process';
-import { createWebFolder, startUpload } from './index.js';
+import {
+  createEmptyFolder,
+  createWebFolder,
+  getAccessToken,
+  getAuthStatus,
+  login,
+  logout,
+  startUpload,
+} from './index.js';
 import type { WebFolder } from './types.js';
 
 const require = createRequire(import.meta.url);
@@ -249,28 +257,74 @@ async function main() {
 
   if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
     console.log(`
-  filekiwi - Upload files to file.kiwi
+  filekiwi - Upload files to file.kiwi (API v3 + OAuth 2.0 PKCE)
 
   Usage:
-    filekiwi <file1> [file2] [file3] ...
-    filekiwi --title "my files" file1.txt file2.pdf
-    filekiwi --resume <webfolderId>
+    filekiwi login                          Sign in with file.kiwi (OAuth 2.0 PKCE)
+    filekiwi logout                         Revoke and clear saved credentials
+    filekiwi status                         Show current authentication status
+    filekiwi <file1> [file2] [file3] ...    Upload files (requires login)
+    filekiwi --title "my files" file1.txt   Upload with custom WebFolder title
+    filekiwi --empty [--title "name"]       Create an empty WebFolder (no login required)
+    filekiwi --resume <webfolderId>         Resume interrupted upload
 
   Options:
     --title <name>          Set WebFolder title
+    --mode <send|share>     Set folder mode (default: send)
+    --empty                 Create an empty WebFolder for browser upload (no auth)
     --resume <webfolderId>  Resume interrupted upload
     --help, -h              Show this help
 `);
     process.exit(0);
   }
 
+  if (args[0] === 'login') {
+    console.log('Opening file.kiwi OAuth 2.0 (PKCE) sign-in in your browser...');
+    const tokens = await login({
+      onAuthUrl: (url) => {
+        console.log(`\nIf your browser did not open automatically, visit:\n  ${url}\n`);
+      },
+    });
+    console.log(`Signed in successfully. Scope: ${tokens.scope}`);
+    console.log(`Credentials saved to: ${getAuthStatus().authFile}`);
+    process.exit(0);
+  }
+
+  if (args[0] === 'logout') {
+    await logout();
+    console.log('Signed out and cleared saved credentials.');
+    process.exit(0);
+  }
+
+  if (args[0] === 'status') {
+    const status = getAuthStatus();
+    if (!status.authenticated) {
+      console.log('Not signed in. Run "filekiwi login" to authenticate for API uploads.');
+      process.exit(0);
+    }
+    console.log(`Authenticated: yes (source: ${status.source})`);
+    if (status.clientId) console.log(`Client ID: ${status.clientId}`);
+    if (status.scope) console.log(`Scope: ${status.scope}`);
+    if (status.expiresAt) console.log(`Access token expires: ${new Date(status.expiresAt).toISOString()}`);
+    console.log(`Refresh token: ${status.hasRefreshToken ? 'available' : 'none'}`);
+    console.log(`Auth file: ${status.authFile}`);
+    process.exit(0);
+  }
+
   let title: string | undefined;
+  let mode: 'send' | 'share' | undefined;
+  let emptyMode = false;
   let resumeId: string | null = null;
   const filePaths: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--title' && args[i + 1]) {
       title = args[++i];
+    } else if (args[i] === '--mode' && args[i + 1]) {
+      const m = args[++i];
+      if (m === 'send' || m === 'share') mode = m;
+    } else if (args[i] === '--empty') {
+      emptyMode = true;
     } else if (args[i] === '--resume' && args[i + 1]) {
       resumeId = args[++i];
     } else if (!args[i].startsWith('-')) {
@@ -279,6 +333,17 @@ async function main() {
   }
 
   const isTTY = process.stdout.isTTY;
+
+  if (emptyMode) {
+    const empty = await createEmptyFolder({ title, mode });
+    if (!isTTY) {
+      process.stdout.write(empty.folderUrl + '\n');
+    } else {
+      console.log(`\n  Empty WebFolder created (upload in browser within ${empty.uploadRequiredWithinHours}h):\n`);
+      console.log(`  ${empty.folderUrl}\n`);
+    }
+    process.exit(0);
+  }
 
   if (resumeId) {
     const tmp = tmpFilePath(resumeId);
@@ -359,11 +424,29 @@ async function main() {
       }
     }
 
+    // Ensure OAuth 2.0 (PKCE) authentication before uploading files on v3
+    let existingToken = await getAccessToken();
+    if (!existingToken) {
+      if (!isTTY) {
+        console.error('Error: Authentication required for API uploads. Run "filekiwi login" or set FILEKIWI_ACCESS_TOKEN.');
+        process.exit(1);
+      }
+      console.log('\n  Sign in with your file.kiwi account to upload files via API v3...');
+      const tokens = await login({
+        onAuthUrl: (url) => {
+          console.log(`\n  If your browser did not open, visit:\n  ${url}\n`);
+        },
+      });
+      existingToken = tokens.accessToken;
+    }
+
     if (!isTTY) {
       process.stderr.write(`Creating link...\n`);
 
       const webfolder = await createWebFolder({
         title,
+        mode,
+        accessToken: existingToken,
         files: filePaths.map((fp) => ({ filepath: fp })),
       });
 
@@ -405,6 +488,8 @@ async function main() {
       // Create webfolder
       const webfolder = await createWebFolder({
         title,
+        mode,
+        accessToken: existingToken,
         files: filePaths.map((fp) => ({ filepath: fp })),
       });
 

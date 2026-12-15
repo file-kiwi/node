@@ -1,8 +1,11 @@
 # @file-kiwi/node
 
-Node.js library and CLI for uploading E2E encrypted files to [file.kiwi](https://file.kiwi).
+Node.js library and CLI for uploading E2E encrypted files to [file.kiwi](https://file.kiwi) via **api.file.kiwi v3**.
 
-For API documentation, limits, encryption details, and policies, see the [API docs](https://file.kiwi/api).
+- **Direct file uploads (`POST /v3/folders` with `files[]`):** Uses **OAuth 2.0 (PKCE)** with your `file.kiwi` account (`filekiwi login`). Standard verified member limits are **50 folders/day**, **100 files/day**, and **no total size limit** (email `api@file.kiwi` to request higher limits).
+- **Empty WebFolder creation (`--empty` / `createEmptyFolder()`):** Requires **no authentication** — creates a link for browser upload.
+
+For complete API documentation, OAuth 2.0 endpoints, and policies, see the [API docs](https://file.kiwi/api).
 
 ## Install
 
@@ -12,55 +15,55 @@ npm install @file-kiwi/node
 
 ## CLI Usage
 
-![filekiwi CLI demo](filekiwi.gif)
-
 ```bash
-# Upload files
+# 1. Sign in once (opens browser for OAuth 2.0 PKCE approval)
+npx @file-kiwi/node login
+
+# 2. Upload files
 npx @file-kiwi/node file1.txt file2.pdf image.png
 
 # With a custom title
 npx @file-kiwi/node --title "Project assets" file1.zip file2.zip
 
+# Create an empty WebFolder for browser upload (no login required)
+npx @file-kiwi/node --empty --title "Drop files here"
+
 # Resume an interrupted upload
 npx @file-kiwi/node --resume <webfolderId>
+
+# Check auth status or sign out
+npx @file-kiwi/node status
+npx @file-kiwi/node logout
 ```
 
 Or install globally to use the short command:
 
 ```bash
 npm install -g @file-kiwi/node
+filekiwi login
 filekiwi file1.txt file2.pdf
 ```
 
-The CLI prints the shareable URL immediately and shows real-time upload progress for each file.
+### Piping & Headless Environments
 
-### Piping
-
-When piped or used in a script, the CLI outputs only the URL to stdout. Progress goes to stderr, so it never breaks the pipeline.
+When piped or used in a script, the CLI outputs only the URL to stdout and progress to stderr. In headless environments, either run `filekiwi login` once on the host or set `FILEKIWI_ACCESS_TOKEN`.
 
 ```bash
-# Save URL to a variable
 URL=$(filekiwi report.pdf)
-
-# Copy to clipboard (macOS)
 filekiwi build.zip | pbcopy
-
-# Send download link via email
-echo "Build complete. Download: $(filekiwi dist.tar.gz)" | mail -s "Release v1.2.3" team@example.com
 ```
-
-If the upload is interrupted, a temporary file `filekiwi.tmp.<webfolderId>.json` is left in the current directory. Use `--resume <webfolderId>` to continue from where it stopped.
-
-File size, count, and retention limits apply. See [Limits](https://file.kiwi/api#limits) for details.
 
 ## Library Usage
 
-### Quick Upload
+### Direct Upload (OAuth 2.0 PKCE)
 
 ```js
-import { createWebFolder, startUpload } from '@file-kiwi/node';
+import { login, createWebFolder, startUpload } from '@file-kiwi/node';
 
-// 1. Create a WebFolder (returns webfolderId, upload URLs, encryption keys, etc.)
+// Sign in interactively once (saved to ~/.config/filekiwi/auth.json),
+// or pass accessToken directly / set FILEKIWI_ACCESS_TOKEN.
+await login();
+
 const webfolder = await createWebFolder({
   title: 'My files',
   files: [
@@ -69,131 +72,31 @@ const webfolder = await createWebFolder({
   ],
 });
 
-console.log(webfolder.webfolderUrl);  // https://file.kiwi/abc123#secretKey
+console.log(webfolder.folderUrl); // https://file.kiwi/abc123#secretKey
 
-// Save webfolder to disk in case upload is interrupted
-fs.writeFileSync('webfolder.json', JSON.stringify(webfolder));
-
-// 2. Upload all files
 await startUpload(webfolder, {
   onProgress: (file, uploaded, total) => {
-    console.log(`${file.fid}: ${uploaded}/${total} chunks`);
+    console.log(`${file.fileId}: ${uploaded}/${total} chunks`);
   },
   onFileComplete: (file) => {
-    console.log(`${file.fid} complete`);
+    console.log(`${file.fileId} complete`);
   },
 });
-
-// Upload done — clean up
-fs.unlinkSync('webfolder.json');
 ```
 
-### Resume Upload
+### Empty WebFolder (No Auth)
 
 ```js
-import { startUpload } from '@file-kiwi/node';
-import fs from 'fs';
+import { createEmptyFolder } from '@file-kiwi/node';
 
-// Load the saved webfolder
-const webfolder = JSON.parse(fs.readFileSync('webfolder.json', 'utf-8'));
-
-// Resume — queries the API for each file's status and skips completed chunks
-await startUpload(webfolder, {
-  resume: true,
-  onProgress: (file, uploaded, total) => {
-    console.log(`${file.fid}: ${uploaded}/${total} chunks`);
-  },
-});
+const folder = await createEmptyFolder({ title: 'Large transfer', mode: 'send' });
+console.log(folder.folderUrl);
 ```
 
-## API Reference
+## Daily Limits
 
-### `createWebFolder(options)`
-
-Creates a WebFolder on file.kiwi. Returns a JSON-serializable webfolder object.
-
-**Parameters:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `options.title` | `string` | No | WebFolder title (default: `MM/DD WebFolder`) |
-| `options.files` | `Array<{ filepath: string }>` | Yes | Files to upload |
-
-**Returns:** `Promise<WebFolder>`
-
-```json
-{
-  "webfolderId": "a3f1b29c",
-  "webfolderUrl": "https://file.kiwi/a3f1b29c#kR7xQ2mN9pLwYjHd",
-  "secretKey": "kR7xQ2mN9pLwYjHd",
-  "apiAuth": "8c4d2e1fa7b03956",
-  "retentionHours": 90,
-  "files": [
-    {
-      "filepath": "/home/user/report.pdf",
-      "filesize": 1048576,
-      "fid": "e5f6a7b8",
-      "chunkSize": 10485760,
-      "chunks": 1,
-      "freeDownloadHours": 24,
-      "uploadUrls": {
-        "head": "https://filekiwi.8bf6ec6d...r2.cloudflarestorage.com/",
-        "tail": "X-Amz-Algorithm=AWS4-HMAC-SHA256&...",
-        "path": "stbox/0328/e5f6a7b8",
-        "signatures": ["a1b2c3d4e5f6..."],
-        "headers": {
-          "x-amz-meta-folder_id": "a3f1b29c",
-          "x-amz-meta-chunks": "1"
-        }
-      }
-    }
-  ]
-}
-```
-
-| Field | Description |
-|-------|-------------|
-| `webfolderId` | Unique WebFolder ID |
-| `webfolderUrl` | Shareable URL with decryption key (`#secretKey`) |
-| `secretKey` | Decryption key (base64url, never sent to server) |
-| `apiAuth` | Auth token for upload verification (keep secret) |
-| `retentionHours` | Hours until files are deleted from server |
-| `files[].filepath` | Local file path |
-| `files[].filesize` | File size in bytes |
-| `files[].fid` | Unique file ID |
-| `files[].chunkSize` | Bytes per chunk |
-| `files[].chunks` | Total number of chunks |
-| `files[].freeDownloadHours` | Free download hours after upload completes |
-| `files[].uploadUrls` | Presigned URL components for chunk uploads |
-
-Save this object to JSON for resume support.
-
----
-
-### `startUpload(webfolder, options?)`
-
-Encrypts and uploads all files in the webfolder.
-
-**Parameters:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `webfolder` | `WebFolder` | Yes | Object from `createWebFolder` or loaded from saved JSON |
-| `options.resume` | `boolean` | No | Query the API and skip already-uploaded chunks. Default: `false` |
-| `options.onProgress` | `(file, uploaded, total) => void` | No | Called after each chunk upload. `file` is the entry from `webfolder.files[]` |
-| `options.onFileComplete` | `(file) => void` | No | Called when a file is fully verified |
-| `options.onError` | `(file, error) => void` | No | Called on error. If provided, the error is not thrown and other files continue uploading |
-
-**Returns:** `Promise<void>`
-
----
-
-## About file.kiwi
-
-file.kiwi is a free file sharing service that lets you share large files online with no size limits and no sign-up. Files are protected with end-to-end encryption, so only you and the recipient can access them. Works in any modern browser across desktop and mobile.
-
-Start [instant file sharing](https://file.kiwi)
-
-## License
-
-MIT
+- **50 folders / day** (UTC)
+- **100 files / day** (UTC, max 10 files per folder)
+- **No total size limit** (up to 999 GiB per file)
+- Allowed file types match logged-in web uploads on `file.kiwi`.
+- Need higher daily limits? Email **[api@file.kiwi](mailto:api@file.kiwi)** with your account email and use case.

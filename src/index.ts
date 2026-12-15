@@ -3,17 +3,41 @@ import path from 'path';
 import {
   Keychain, bufferToStream, arrayToB64, encryptFileStream,
 } from './crypto.js';
+import {
+  getAccessToken,
+  getAuthStatus,
+  login,
+  logout,
+  refreshStoredTokens,
+} from './auth.js';
 import type {
-  WebFolder, WebFolderFile, CreateWebFolderOptions,
-  StartUploadOptions, GenerateKeysResult,
+  WebFolder,
+  WebFolderFile,
+  EmptyFolder,
+  CreateWebFolderOptions,
+  CreateEmptyFolderOptions,
+  StartUploadOptions,
+  GenerateKeysResult,
 } from './types.js';
 
 export type {
-  WebFolder, WebFolderFile, UploadUrls,
-  CreateWebFolderOptions, StartUploadOptions, GenerateKeysResult,
+  FolderMode,
+  WebFolder,
+  WebFolderFile,
+  EmptyFolder,
+  UploadUrls,
+  CreateWebFolderOptions,
+  CreateEmptyFolderOptions,
+  StartUploadOptions,
+  GenerateKeysResult,
+  StoredOAuthTokens,
+  LoginOptions,
+  AuthStatus,
 } from './types.js';
 
-const API_BASE = process.env.FILEKIWI_API || 'https://api.file.kiwi';
+export { login, logout, getAccessToken, getAuthStatus, refreshStoredTokens };
+
+const API_BASE = (process.env.FILEKIWI_API || 'https://api.file.kiwi').replace(/\/+$/, '');
 
 // --- Helpers ---
 
@@ -26,10 +50,46 @@ function buildChunkOrder(total: number): number[] {
 
 // --- Public API ---
 
+/**
+ * Create an empty WebFolder for browser upload (no authentication required).
+ * Users open the returned folderUrl in a browser and upload within 24 hours.
+ */
+export async function createEmptyFolder(options: CreateEmptyFolderOptions = {}): Promise<EmptyFolder> {
+  const res = await fetch(`${API_BASE}/v3/folders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...(options.title ? { title: options.title } : {}),
+      mode: options.mode || 'send',
+      encryption: { keyStrategy: 'server_generated' },
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}) as any);
+    throw new Error(body.message || body.error || `API returned ${res.status}`);
+  }
+
+  return (await res.json()) as EmptyFolder;
+}
+
+/**
+ * Create a v3 WebFolder with files for direct API upload.
+ * Requires an OAuth 2.0 (PKCE) Bearer access token (run `filekiwi login`,
+ * set `FILEKIWI_ACCESS_TOKEN`, or pass `options.accessToken`).
+ */
 export async function createWebFolder(options: CreateWebFolderOptions): Promise<WebFolder> {
-  const fileEntries: Array<{ filepath: string; filename: string; filesize: number }> = [];
+  const accessToken = await getAccessToken({ accessToken: options.accessToken });
+  if (!accessToken) {
+    throw new Error(
+      'OAuth 2.0 authentication is required for API file uploads. Run "filekiwi login" or set FILEKIWI_ACCESS_TOKEN.'
+    );
+  }
+
+  const fileEntries: Array<{ filepath: string; filename: string; filesize: number; mimetype?: string }> = [];
   for (const fp of options.files) {
     const filepath = typeof fp === 'string' ? fp : fp.filepath;
+    const mimetype = typeof fp === 'string' ? undefined : fp.mimetype;
     const resolved = path.resolve(filepath);
     if (!fs.existsSync(resolved)) throw new Error(`File not found: ${filepath}`);
     const stat = fs.statSync(resolved);
@@ -38,6 +98,7 @@ export async function createWebFolder(options: CreateWebFolderOptions): Promise<
       filepath: resolved,
       filename: path.basename(resolved),
       filesize: stat.size,
+      mimetype,
     });
   }
 
@@ -67,37 +128,58 @@ export async function createWebFolder(options: CreateWebFolderOptions): Promise<
     encryptedFilenames.push(arrayToB64(encBuf));
   }
 
-  // Create webfolder via API
-  const res = await fetch(`${API_BASE}/v1/delivery-webfolder`, {
+  // Create webfolder via v3 API
+  const res = await fetch(`${API_BASE}/v3/folders`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
     body: JSON.stringify({
       title,
-      ske,
+      mode: options.mode || 'send',
+      encryption: { ske },
       files: fileEntries.map((f, idx) => ({
         filename: encryptedFilenames[idx],
         filesize: f.filesize,
+        ...(f.mimetype ? { mimetype: f.mimetype } : {}),
       })),
     }),
   });
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}) as any);
-    throw new Error(body.error || `API returned ${res.status}`);
+    if (res.status === 401) {
+      throw new Error(
+        body.message ||
+          'Authentication failed or token expired. Run "filekiwi login" to re-authenticate.'
+      );
+    }
+    throw new Error(body.message || body.error || `API returned ${res.status}`);
   }
 
-  const data = await res.json() as any;
+  const data = (await res.json()) as any;
+  const folderId: string = data.folderId;
+  const folderUrl = `${data.folderUrl}#${secretKey}`;
+  const uploadAuth: string = data.uploadAuth || '';
 
   const webfolder: WebFolder = {
-    webfolderId: data.webfolderId,
-    webfolderUrl: `${data.webfolderUrl}#${secretKey}`,
+    folderId,
+    webfolderId: folderId,
+    folderUrl,
+    webfolderUrl: folderUrl,
     secretKey,
-    apiAuth: data.apiAuth,
+    uploadAuth,
+    apiAuth: uploadAuth,
+    mode: data.mode || options.mode || 'send',
     retentionHours: data.retentionHours || 90,
     files: data.files.map((meta: any, i: number) => {
-      const { filename: _enc, ...rest } = meta;
+      const { filename: _enc, fileId, ...rest } = meta;
+      const id = fileId || meta.fid;
       return {
         ...rest,
+        fileId: id,
+        fid: id,
         filepath: fileEntries[i].filepath,
         filesize: fileEntries[i].filesize,
       };
@@ -109,14 +191,21 @@ export async function createWebFolder(options: CreateWebFolderOptions): Promise<
 
 export async function startUpload(webfolder: WebFolder, options: StartUploadOptions = {}): Promise<void> {
   const { resume = false, onProgress, onFileComplete, onError } = options;
+  const folderId = webfolder.folderId || webfolder.webfolderId;
+  const uploadAuth = webfolder.uploadAuth || webfolder.apiAuth || '';
+  const accessToken = await getAccessToken({ accessToken: options.accessToken }).catch(() => null);
+  const statusHeaders: Record<string, string> = accessToken
+    ? { Authorization: `Bearer ${accessToken}` }
+    : {};
 
-  // If resume, query API for each file's status
+  // If resume, query v3 API for each file's status
   const skipChunks: Array<'complete' | Set<number>> = [];
   if (resume) {
     for (const file of webfolder.files) {
-      const checkUrl = `${API_BASE}/v1/upload/check/${file.fid}?webfolderId=${webfolder.webfolderId}`;
-      const checkRes = await fetch(checkUrl);
-      const checkData = await checkRes.json() as { complete: boolean; missing: number[] };
+      const fileId = file.fileId || file.fid;
+      const checkUrl = `${API_BASE}/v3/folders/${encodeURIComponent(folderId)}/files/${encodeURIComponent(fileId)}/upload-status`;
+      const checkRes = await fetch(checkUrl, { headers: statusHeaders });
+      const checkData = (await checkRes.json()) as { complete: boolean; missing: number[] };
 
       if (checkData.complete) {
         skipChunks.push('complete');
@@ -134,6 +223,7 @@ export async function startUpload(webfolder: WebFolder, options: StartUploadOpti
 
   for (let i = 0; i < webfolder.files.length; i++) {
     const meta = webfolder.files[i];
+    const fileId = meta.fileId || meta.fid;
 
     if (skipChunks[i] === 'complete') {
       onProgress?.(meta, meta.chunks, meta.chunks);
@@ -193,9 +283,10 @@ export async function startUpload(webfolder: WebFolder, options: StartUploadOpti
       await fileHandle.close();
     }
 
-    // Verify completion
-    const checkUrl = `${API_BASE}/v1/upload/check/${meta.fid}?webfolderId=${webfolder.webfolderId}&apiAuth=${encodeURIComponent(webfolder.apiAuth)}`;
-    await fetch(checkUrl);
+    // Verify completion on v3
+    const query = uploadAuth ? `?uploadAuth=${encodeURIComponent(uploadAuth)}` : '';
+    const checkUrl = `${API_BASE}/v3/folders/${encodeURIComponent(folderId)}/files/${encodeURIComponent(fileId)}/upload-status${query}`;
+    await fetch(checkUrl, { headers: statusHeaders });
 
     onFileComplete?.(meta);
   }

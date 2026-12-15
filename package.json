@@ -1,7 +1,7 @@
 {
   "name": "@file-kiwi/node",
-  "version": "1.0.9",
-  "description": "Node.js library and CLI for uploading E2E encrypted files to file.kiwi",
+  "version": "2.0.0",
+  "description": "Node.js library and CLI for free file upload and E2E encrypted file sharing with file.kiwi",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
@@ -17,6 +17,8 @@
   },
   "keywords": [
     "file-upload",
+    "free-file-upload",
+    "large-file-upload",
     "file-sharing",
     "filekiwi",
     "cli",
@@ -27,7 +29,7 @@
     "type": "git",
     "url": "https://github.com/file-kiwi/node.git"
   },
-  "homepage": "https://file.kiwi/api",
+  "homepage": "https://file.kiwi/",
   "license": "MIT",
   "dependencies": {
     "qrcode-terminal": "^0.12.0",
